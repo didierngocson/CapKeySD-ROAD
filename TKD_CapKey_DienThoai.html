@@ -17,7 +17,7 @@ h1 { font-size: 20px; margin: 4px 0 14px; }
 h2 { font-size: 16px; margin: 22px 0 8px; }
 section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:14px; }
 label { display:block; font-size:13px; color:var(--muted); margin:10px 0 4px; }
-input[type=text], input[type=password], input[type=number], textarea {
+input[type=text], input[type=password], input[type=number], textarea, select {
   width:100%; padding:10px; font-size:16px; color:var(--text); background:var(--bg);
   border:1px solid var(--line); border-radius:8px; font-family: inherit;
 }
@@ -42,6 +42,8 @@ button.primary { background:var(--accent); color:var(--accent-text); border-colo
 <!-- Lần đầu: tạo cặp khóa -->
 <section id="setup" hidden>
   <p><b>Lần đầu dùng.</b> Đặt mật khẩu để bảo vệ khóa trên máy này, rồi tạo cặp khóa mới. Khóa chỉ nằm trong trình duyệt này (đã mã hóa), không gửi đi đâu.</p>
+  <label for="pname">Tên sản phẩm đầu tiên</label>
+  <input type="text" id="pname" value="TKD">
   <label for="pw1">Đặt mật khẩu mở khóa (tối thiểu 8 ký tự)</label>
   <input type="password" id="pw1" autocomplete="new-password">
   <label for="pw2">Nhập lại mật khẩu</label>
@@ -58,7 +60,8 @@ button.primary { background:var(--accent); color:var(--accent-text); border-colo
 
 <!-- Sao lưu khóa -->
 <section id="backup" hidden>
-  <p class="note" style="margin-top:0"><b>QUAN TRỌNG:</b> sao chép Private key bên dưới và cất ở nơi an toàn (ghi chú có khóa, trình quản lý mật khẩu, USB). Mất nó là mọi key đã cấp mất hiệu lực. Không gửi qua Zalo hay Telegram.</p>
+  <p id="backupFor" style="margin:0 0 6px;font-weight:600"></p>
+  <p class="note" style="margin-top:0"><b>QUAN TRỌNG:</b> sao chép Private key bên dưới và cất ở nơi an toàn (ghi chú có khóa, trình quản lý mật khẩu, USB). Mất nó là mọi key đã cấp mất hiệu lực. Không gửi qua Zalo hay Telegram. Mỗi sản phẩm có khóa riêng: key của sản phẩm này không dùng được cho sản phẩm khác.</p>
   <label for="privOut">Private key (BÍ MẬT)</label>
   <textarea id="privOut" rows="6" readonly></textarea>
   <button type="button" id="btnCopyPriv" style="margin-top:8px">Sao chép private key</button>
@@ -80,6 +83,8 @@ button.primary { background:var(--accent); color:var(--accent-text); border-colo
 <!-- Cấp key -->
 <div id="main" hidden>
   <section>
+    <label for="prodSel">Sản phẩm (mỗi sản phẩm một khóa riêng)</label>
+    <select id="prodSel"></select>
     <label for="mid">Mã máy khách gửi</label>
     <textarea id="mid" rows="2" placeholder="Dán mã máy vào đây"></textarea>
     <label for="cus">Tên khách</label>
@@ -118,6 +123,15 @@ button.primary { background:var(--accent); color:var(--accent-text); border-colo
 
   <h2>Key đã cấp trên máy này (50 gần nhất)</h2>
   <section id="history"></section>
+  <details style="margin-bottom:12px">
+    <summary>Thêm sản phẩm mới (ví dụ Smap)</summary>
+    <label for="newName">Tên sản phẩm</label>
+    <input type="text" id="newName" placeholder="Smap">
+    <label for="newPem">Đã có private key riêng cho sản phẩm này? Dán vào đây (bỏ trống để tạo khóa mới)</label>
+    <textarea id="newPem" rows="3" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+    <button type="button" id="btnAddProd" style="margin-top:8px">Thêm sản phẩm</button>
+    <p class="msg" id="addMsg"></p>
+  </details>
   <p class="row"><button type="button" id="btnShowBackup">Sao lưu / xem khóa</button><button type="button" id="btnLock">Khóa lại</button></p>
 </div>
 </main>
@@ -228,16 +242,31 @@ async function decryptStore(st, pw) {
     return new Uint8Array(der);
   } catch (e) { throw new Error('Sai mật khẩu.'); }
 }
+// Kho nhiều sản phẩm: dùng chung một khóa suy ra từ mật khẩu, mỗi sản phẩm một IV riêng
+async function encWith(key, der) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, der));
+  return { iv: b64u(iv), ct: b64u(ct) };
+}
+async function decWith(key, p) {
+  try {
+    return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64uToBytes(p.iv) }, key, b64uToBytes(p.ct)));
+  } catch (e) { throw new Error('Sai mật khẩu.'); }
+}
 // ==CORE-END==
 
 if (typeof document !== 'undefined') {
   const $ = id => document.getElementById(id);
-  const STORE = 'tkdPk', HIST = 'tkdKeys', LOCK_MS = 10 * 60 * 1000;
-  let PRIV = null, NB = null, DER = null, PUB = null, lockTimer = null;
+  const STORE = 'tkdPk', HIST = 'tkdKeys', CURK = 'tkdCur', LOCK_MS = 10 * 60 * 1000;
+  // SKEY: khóa mở kho (suy ra từ mật khẩu). PRODS: các sản phẩm đã giải mã, chỉ nằm trong bộ nhớ khi đang mở.
+  let SKEY = null, SALT = null, PRODS = [], CUR = null, lockTimer = null;
 
   const msg = (id, t) => { $(id).textContent = t || ''; };
   const show = which => { for (const id of ['setup', 'backup', 'unlock', 'main']) $(id).hidden = id !== which; };
   const fmt = unix => new Date(unix * 1000).toLocaleString('vi-VN');
+  const cur = () => PRODS.find(p => p.id === CUR) || null;
+  const isOpen = () => SKEY !== null && cur() !== null;
+  const newId = () => 'p' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
 
   async function copyText(text, btn) {
     try { await navigator.clipboard.writeText(text); }
@@ -250,14 +279,36 @@ if (typeof document !== 'undefined') {
 
   function resetTimer() {
     clearTimeout(lockTimer);
-    if (PRIV) lockTimer = setTimeout(lock, LOCK_MS);
+    if (SKEY) lockTimer = setTimeout(lock, LOCK_MS);
   }
   function lock() {
-    PRIV = null; NB = null; DER = null; PUB = null; clearTimeout(lockTimer);
+    SKEY = null; SALT = null; PRODS = []; CUR = null; clearTimeout(lockTimer);
     $('keyOut').value = ''; $('privOut').value = ''; $('result').hidden = true;
     show(localStorage.getItem(STORE) ? 'unlock' : 'setup');
   }
 
+  // ---- kho lưu trong máy (v2), tự nâng cấp từ bản cũ (v1 = một khóa) ----
+  function readStore() {
+    const raw = localStorage.getItem(STORE);
+    if (!raw) return null;
+    const st = JSON.parse(raw);
+    if (st.v === 1) return { v: 2, salt: st.salt, products: [{ id: 'p1', name: 'TKD', iv: st.iv, ct: st.ct }] };
+    return st;
+  }
+  function writeStore() {
+    localStorage.setItem(STORE, JSON.stringify({
+      v: 2, salt: b64u(SALT),
+      products: PRODS.map(p => ({ id: p.id, name: p.name, iv: p.iv, ct: p.ct }))
+    }));
+  }
+  async function attach(p, der) {
+    p.der = der;
+    p.priv = await importPriv(der, false);
+    p.pub = await getPublicParts(der);
+    p.nb = b64uToBytes(p.pub.n);
+  }
+
+  // ---- lịch sử ----
   function loadHist() { try { return JSON.parse(localStorage.getItem(HIST) || '[]'); } catch (e) { return []; } }
   function renderHist() {
     const box = $('history'); box.textContent = '';
@@ -266,7 +317,7 @@ if (typeof document !== 'undefined') {
     for (const k of list) {
       const d = document.createElement('div'); d.className = 'item';
       const t = document.createElement('div');
-      t.textContent = k.c + ' · ' + (k.perm ? 'Vĩnh viễn' : 'đến ' + fmt(k.exp));
+      t.textContent = (k.p || 'TKD') + ' · ' + k.c + ' · ' + (k.perm ? 'Vĩnh viễn' : 'đến ' + fmt(k.exp));
       const m = document.createElement('small');
       m.textContent = 'Máy ' + k.m + ' · cấp ' + fmt(k.t);
       const b = document.createElement('button'); b.textContent = 'Sao chép key';
@@ -275,37 +326,62 @@ if (typeof document !== 'undefined') {
     }
   }
 
-  async function openSession(der) {
-    DER = der;
-    PRIV = await importPriv(der, false);
-    PUB = await getPublicParts(der);
-    NB = b64uToBytes(PUB.n);
-    resetTimer();
+  // ---- màn hình ----
+  function fillSel() {
+    const s = $('prodSel'); s.textContent = '';
+    for (const p of PRODS) {
+      const o = document.createElement('option'); o.value = p.id; o.textContent = p.name; s.append(o);
+    }
+    s.value = CUR;
+    $('btnMake').textContent = 'Tạo key cho ' + cur().name;
   }
   function showBackup() {
-    $('privOut').value = derToPem(DER);
-    $('pubOut').value = publicXml(PUB);
+    const p = cur();
+    $('backupFor').textContent = 'Sản phẩm: ' + p.name;
+    $('privOut').value = derToPem(p.der);
+    $('pubOut').value = publicXml(p.pub);
     show('backup');
   }
-  async function unlockWith(pw) {
-    const st = JSON.parse(localStorage.getItem(STORE));
-    await openSession(await decryptStore(st, pw));
-    show('main'); renderHist();
+  function enterMain(goBackup) {
+    fillSel(); renderHist(); resetTimer();
+    if (goBackup) showBackup(); else show('main');
   }
 
-  // dùng chung cho "Tạo mới" và "Dán private.pem"
+  async function unlockWith(pw) {
+    const st = readStore();
+    const salt = b64uToBytes(st.salt);
+    const key = await pwKey(pw, salt);
+    const prods = [];
+    for (const p of st.products) {
+      const q = { id: p.id, name: p.name, iv: p.iv, ct: p.ct };
+      await attach(q, await decWith(key, q));
+      prods.push(q);
+    }
+    SKEY = key; SALT = salt; PRODS = prods;
+    const saved = localStorage.getItem(CURK);
+    CUR = (prods.find(p => p.id === saved) || prods[0]).id;
+    writeStore();   // lưu lại ở dạng v2 (nâng cấp từ bản cũ nếu cần)
+    enterMain(false);
+  }
+
+  // dùng chung cho "Tạo mới" và "Dán private.pem" ở lần đầu
   async function setupWith(getDer, goBackup) {
     msg('setupMsg');
     try {
       const p1 = $('pw1').value, p2 = $('pw2').value;
+      const name = $('pname').value.trim() || 'TKD';
       if (p1.length < 8) throw new Error('Mật khẩu tối thiểu 8 ký tự.');
       if (p1 !== p2) throw new Error('Hai mật khẩu không giống nhau.');
       const der = await getDer();
-      const blob = await encryptStore(der, p1);
-      localStorage.setItem(STORE, JSON.stringify({ v: 1, ...blob }));
+      const salt = crypto.getRandomValues(new Uint8Array(16));
+      const key = await pwKey(p1, salt);
+      const e = await encWith(key, der);
+      const q = { id: newId(), name, iv: e.iv, ct: e.ct };
+      await attach(q, der);
+      SKEY = key; SALT = salt; PRODS = [q]; CUR = q.id;
+      localStorage.setItem(CURK, CUR); writeStore();
       $('pem').value = ''; $('pw1').value = ''; $('pw2').value = '';
-      await openSession(der);
-      if (goBackup) showBackup(); else { show('main'); renderHist(); }
+      enterMain(goBackup);
     } catch (e) { msg('setupMsg', e.message); }
   }
   $('btnGen').onclick = () => setupWith(genPrivateDer, true);
@@ -319,16 +395,44 @@ if (typeof document !== 'undefined') {
   $('pw').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnUnlock').click(); });
 
   $('btnWipe').onclick = () => {
-    if (confirm('Xóa khóa khỏi máy này? Bạn phải dán lại private key đã sao lưu để dùng tiếp.')) {
+    if (confirm('Xóa TOÀN BỘ khóa (mọi sản phẩm) khỏi máy này? Bạn phải dán lại private key đã sao lưu để dùng tiếp.')) {
       localStorage.removeItem(STORE); lock();
     }
   };
   $('btnLock').onclick = lock;
-  $('btnShowBackup').onclick = () => { if (DER) showBackup(); };
+  $('btnShowBackup').onclick = () => { if (isOpen()) showBackup(); };
   $('btnBackupDone').onclick = () => { $('privOut').value = ''; show('main'); renderHist(); };
   $('btnCopyPriv').onclick = () => copyText($('privOut').value, $('btnCopyPriv'));
   $('btnCopyPub').onclick = () => copyText($('pubOut').value, $('btnCopyPub'));
 
+  // ---- chọn / thêm sản phẩm ----
+  $('prodSel').onchange = () => {
+    CUR = $('prodSel').value; localStorage.setItem(CURK, CUR);
+    $('keyOut').value = ''; $('result').hidden = true; msg('makeMsg');
+    $('btnMake').textContent = 'Tạo key cho ' + cur().name;
+    resetTimer();
+  };
+  $('btnAddProd').onclick = async () => {
+    msg('addMsg');
+    try {
+      if (!isOpen()) throw new Error('Hãy mở khóa lại.');
+      const name = $('newName').value.trim();
+      if (!name) throw new Error('Chưa nhập tên sản phẩm.');
+      if (PRODS.some(p => p.name.toLowerCase() === name.toLowerCase())) throw new Error('Tên sản phẩm này đã có.');
+      const pemTxt = $('newPem').value.trim();
+      const der = pemTxt ? pemToDer(pemTxt) : await genPrivateDer();
+      const e = await encWith(SKEY, der);
+      const q = { id: newId(), name, iv: e.iv, ct: e.ct };
+      await attach(q, der);
+      if (PRODS.some(p => p.pub.n === q.pub.n)) throw new Error('Khóa này đang dùng cho sản phẩm khác. Mỗi sản phẩm phải có khóa riêng.');
+      PRODS.push(q); CUR = q.id;
+      localStorage.setItem(CURK, CUR); writeStore();
+      $('newName').value = ''; $('newPem').value = '';
+      fillSel(); renderHist(); showBackup(); resetTimer();
+    } catch (e) { msg('addMsg', e.message); }
+  };
+
+  // ---- cấp key ----
   document.querySelectorAll('input[name=kind]').forEach(r => r.onchange = () => {
     $('daysRow').hidden = document.querySelector('input[name=kind]:checked').value === 'perm';
   });
@@ -337,7 +441,8 @@ if (typeof document !== 'undefined') {
   $('btnMake').onclick = async () => {
     msg('makeMsg'); $('result').hidden = true;
     try {
-      if (!PRIV) throw new Error('Hãy mở khóa lại.');
+      if (!isOpen()) throw new Error('Hãy mở khóa lại.');
+      const p = cur();
       const mid = $('mid').value.trim();
       const cus = $('cus').value.trim() || 'khach';
       if (!mid) throw new Error('Chưa nhập mã máy.');
@@ -346,12 +451,12 @@ if (typeof document !== 'undefined') {
       if (!perm && !(days >= 1 && days <= 3650)) throw new Error('Số ngày phải từ 1 đến 3650.');
       const now = Math.floor(Date.now() / 1000);
       const exp = now + days * 86400;
-      const key = await makeKey(PRIV, NB, { machineId: mid, customer: cus, permanent: perm, issuedAt: now, expiresAt: exp });
+      const key = await makeKey(p.priv, p.nb, { machineId: mid, customer: cus, permanent: perm, issuedAt: now, expiresAt: exp });
       $('keyOut').value = key;
-      $('info').textContent = 'Khách: ' + cus + ' · ' + (perm ? 'Vĩnh viễn' : 'Hết hạn: ' + fmt(exp));
+      $('info').textContent = 'Sản phẩm: ' + p.name + ' · Khách: ' + cus + ' · ' + (perm ? 'Vĩnh viễn' : 'Hết hạn: ' + fmt(exp));
       $('result').hidden = false;
       $('btnShare').hidden = !navigator.share;
-      const h = loadHist(); h.unshift({ t: now, c: cus, m: mid, perm, exp: perm ? 0 : exp, key });
+      const h = loadHist(); h.unshift({ t: now, c: cus, m: mid, perm, exp: perm ? 0 : exp, key, p: p.name });
       localStorage.setItem(HIST, JSON.stringify(h.slice(0, 50)));
       renderHist(); resetTimer();
     } catch (e) { msg('makeMsg', e.message); }
